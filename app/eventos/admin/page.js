@@ -8,6 +8,9 @@ const norm = v => clean(v).normalize('NFD').replace(/[\u0300-\u036f]/g,'').toLow
 const dateCode = s => s ? s.slice(8,10)+s.slice(5,7)+s.slice(0,4) : '';
 const nameKeys=['nome','nome completo','convidado','convidados','nome do convidado'];
 const tableKeys=['mesa','numero da mesa','mesa numero','setor','setorizacao'];
+const ageKeys=['idade','idade crianca','idade da crianca','idade (anos)','idade_crianca'];
+const noteKeys=['observacoes','observacao','obs'];
+const parseAge=v=>{const t=norm(v);if(!t)return null;const m=t.match(/^(\d{1,2})(?:\s*anos?)?$/);return m&&Number(m[1])<=17?Number(m[1]):NaN;};
 const detect=(row,keys)=>row.findIndex(x=>keys.includes(norm(x)));
 
 export default function AdminEventos(){
@@ -17,6 +20,7 @@ export default function AdminEventos(){
   const [eventId,setEventId]=useState(''),[guestCount,setGuestCount]=useState(0);
   const [sheets,setSheets]=useState([]),[sheetIndex,setSheetIndex]=useState(0),[headerIndex,setHeaderIndex]=useState(0);
   const [nameCol,setNameCol]=useState(0),[tableCol,setTableCol]=useState(-1),[uploading,setUploading]=useState(false);
+  const [ageCol,setAgeCol]=useState(-1),[noteCol,setNoteCol]=useState(-1);
   const [staff,setStaff]=useState([]),[assigned,setAssigned]=useState([]),[staffId,setStaffId]=useState(''),[newStaff,setNewStaff]=useState('');
 
   const loadEvents=useCallback(async()=>{
@@ -84,7 +88,7 @@ export default function AdminEventos(){
     setSheetIndex(index);const rows=items[index]?.data||[];let indexHeader=0;
     for(let i=0;i<Math.min(30,rows.length);i++)if(detect(rows[i]||[],nameKeys)>=0){indexHeader=i;break;}
     setHeaderIndex(indexHeader);setNameCol(Math.max(0,detect(rows[indexHeader]||[],nameKeys)));
-    setTableCol(detect(rows[indexHeader]||[],tableKeys));
+    setTableCol(detect(rows[indexHeader]||[],tableKeys));setAgeCol(detect(rows[indexHeader]||[],ageKeys));setNoteCol(detect(rows[indexHeader]||[],noteKeys));
   }
   async function readFile(e){const file=e.target.files?.[0];if(!file)return;setMessage('');setSheets([]);
     if(!/\.xlsx$/i.test(file.name)){setMessage('Escolha um arquivo .xlsx.');return;}
@@ -102,15 +106,15 @@ export default function AdminEventos(){
   const headings=rows[headerIndex]||[];
   const maxCols=Math.max(1,headings.length,...rows.slice(headerIndex+1,headerIndex+4).map(r=>r.length));
   const cols=Array.from({length:maxCols},(_,i)=>({value:i,label:clean(headings[i])||'Coluna '+(i+1)}));
-  const people=useMemo(()=>rows.slice(headerIndex+1).map((row,i)=>({key:i,name:clean(row[nameCol]),table:tableCol<0?'':clean(row[tableCol])})).filter(p=>p.name),[rows,headerIndex,nameCol,tableCol]);
-  const invalid=people.some(p=>p.name.length>250);
+  const people=useMemo(()=>rows.slice(headerIndex+1).map((row,i)=>({key:i,name:clean(row[nameCol]),table:tableCol<0?'':clean(row[tableCol]),age:ageCol<0?null:parseAge(row[ageCol]),note:noteCol<0?null:clean(row[noteCol])||null})).filter(p=>p.name),[rows,headerIndex,nameCol,tableCol,ageCol,noteCol]);
+  const invalid=people.some(p=>p.name.length>250||Number.isNaN(p.age));
   async function importGuests(){
     if(!admin||!eventId||guestCount||!people.length||invalid||uploading||busy)return;
     if(people.length>5000){setMessage('Limite de 5.000 convidados por importação.');return;}
     if(!window.confirm('Importar '+people.length+' convidados para o evento selecionado?'))return;
     setUploading(true);setMessage('');let saved=0;
     for(let i=0;i<people.length;i+=100){
-      const batch=people.slice(i,i+100).map(p=>({evento_id:eventId,nome:p.name,mesa:p.table||null}));
+      const batch=people.slice(i,i+100).map(p=>({evento_id:eventId,nome:p.name,mesa:p.table||null,idade_crianca:p.age,observacoes:p.note}));
       const {error}=await supabase.from('convidados').insert(batch);
       if(error){setMessage('Importação interrompida após '+saved+' nomes. Não repita sem conferir os registros: '+error.message);setUploading(false);return;}
       saved+=batch.length;
@@ -161,12 +165,14 @@ export default function AdminEventos(){
       </div>
       {sheets.length>0&&<div className="agenda-form">
         <label>Aba<select value={sheetIndex} onChange={e=>chooseSheet(sheets,Number(e.target.value))}>{sheets.map((s,i)=><option key={i} value={i}>{s.sheet}</option>)}</select></label>
-        <label>Linha com cabeçalhos<select value={headerIndex} onChange={e=>{const i=Number(e.target.value);setHeaderIndex(i);setNameCol(Math.max(0,detect(rows[i]||[],nameKeys)));setTableCol(detect(rows[i]||[],tableKeys));}}>{rows.slice(0,30).map((r,i)=><option key={i} value={i}>Linha {i+1}: {r.slice(0,3).map(clean).join(' | ').slice(0,75)}</option>)}</select></label>
+        <label>Linha com cabeçalhos<select value={headerIndex} onChange={e=>{const i=Number(e.target.value);setHeaderIndex(i);setNameCol(Math.max(0,detect(rows[i]||[],nameKeys)));setTableCol(detect(rows[i]||[],tableKeys));setAgeCol(detect(rows[i]||[],ageKeys));setNoteCol(detect(rows[i]||[],noteKeys));}}>{rows.slice(0,30).map((r,i)=><option key={i} value={i}>Linha {i+1}: {r.slice(0,3).map(clean).join(' | ').slice(0,75)}</option>)}</select></label>
         <label>Coluna de nomes<select value={nameCol} onChange={e=>setNameCol(Number(e.target.value))}>{cols.map(c=><option key={c.value} value={c.value}>{c.label}</option>)}</select></label>
         <label>Coluna de mesa ou setor<select value={tableCol} onChange={e=>setTableCol(Number(e.target.value))}><option value={-1}>Sem mesa</option>{cols.map(c=><option key={c.value} value={c.value}>{c.label}</option>)}</select></label>
-        <p><b>{people.length} convidados identificados.</b> Prévia:</p>
-        <div style={{overflowX:'auto'}}><table style={{width:'100%'}}><thead><tr><th>Nome</th><th>Mesa</th></tr></thead><tbody>{people.slice(0,5).map(p=><tr key={p.key}><td>{p.name}</td><td>{p.table||'—'}</td></tr>)}</tbody></table></div>
-        {invalid&&<p role="alert">Há nomes acima do limite de 250 caracteres.</p>}
+        <label>Coluna de idade infantil<select value={ageCol} onChange={e=>setAgeCol(Number(e.target.value))}><option value={-1}>Sem idade</option>{cols.map(c=><option key={c.value} value={c.value}>{c.label}</option>)}</select></label>
+        <label>Coluna de observações<select value={noteCol} onChange={e=>setNoteCol(Number(e.target.value))}><option value={-1}>Sem observações</option>{cols.map(c=><option key={c.value} value={c.value}>{c.label}</option>)}</select></label>
+        <p><b>{people.length} convidados identificados.</b> {people.filter(p=>p.age!==null&&!Number.isNaN(p.age)).length} crianças com idade informada. Prévia:</p>
+        <div style={{overflowX:'auto'}}><table style={{width:'100%'}}><thead><tr><th>Nome</th><th>Mesa</th><th>Idade</th><th>Observações</th></tr></thead><tbody>{[...people.slice(0,5),...people.slice(5).filter(p=>p.age!==null||p.note)].map(p=><tr key={p.key}><td>{p.name}</td><td>{p.table||'—'}</td><td>{Number.isNaN(p.age)?'Inválida':p.age??'—'}</td><td>{p.note||'—'}</td></tr>)}</tbody></table></div>
+        {invalid&&<p role="alert">Há nomes acima de 250 caracteres ou idades inválidas. Informe idades infantis de 0 a 17 anos ou deixe em branco.</p>}
         <button type="button" className="agenda-submit" disabled={!eventId||guestCount>0||!people.length||invalid||busy||uploading} onClick={importGuests}>{uploading?'Importando…':'Confirmar importação de '+people.length+' convidados'}</button>
       </div>}
       </section>
