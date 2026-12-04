@@ -34,6 +34,12 @@ function apresentarMesa(valor) {
   return texto;
 }
 
+const FILA_PREFIXO = 'pm:offline-fila:';
+const CACHE_PREFIXO = 'pm:offline-lista:';
+function lerLocal(chave, padrao) {
+  const valor = localStorage.getItem(chave);
+  return valor ? JSON.parse(valor) : padrao;
+}
 const SESSION_MS = 12 * 60 * 60 * 1000;
 const normalizar = v => String(v ?? '').normalize('NFD').replace(/[\u0300-\u036f]/g,'').toLowerCase().trim();
 const corresponde = (nome, busca) => normalizar(busca).split(/\s+/).every(p => normalizar(nome).includes(p));
@@ -67,6 +73,63 @@ export default function Home() {
   const [online,setOnline] = useState(true);
   const [letraAtiva,setLetraAtiva] = useState('');
   const sessaoAtual = useRef('');
+  const [fila,setFila] = useState([]);
+  const [filaPronta,setFilaPronta] = useState(false);
+  const [sincronizando,setSincronizando] = useState(false);
+  const [mensagemFila,setMensagemFila] = useState('');
+  const [listaLocal,setListaLocal] = useState(false);
+  const filaRef = useRef([]);
+  const syncRef = useRef(false);
+  const chaveFila = eventoId && sessaoToken ? FILA_PREFIXO+eventoId+':'+encodeURIComponent(recepcionista) : '';
+  const chaveCache = sessaoToken ? CACHE_PREFIXO+sessaoToken : '';
+  function salvarFila(proxima) {
+    if(!chaveFila) throw new Error('Acesso regular necessário para usar o modo offline.');
+    if(proxima.length) localStorage.setItem(chaveFila,JSON.stringify(proxima));
+    else localStorage.removeItem(chaveFila);
+    filaRef.current=proxima;setFila(proxima);
+  }
+  useEffect(()=>{
+    setFilaPronta(false);setMensagemFila('');setListaLocal(false);
+    filaRef.current=[];setFila([]);
+    if(!chaveFila)return;
+    try {
+      const pendentes=lerLocal(chaveFila,[]);
+      if(!Array.isArray(pendentes)||pendentes.some(p=>!UUID_RE.test(p.id)||typeof p.nome!=='string'))throw new Error('Fila local inválida.');
+      filaRef.current=pendentes;setFila(pendentes);setFilaPronta(true);
+      const cache=lerLocal(chaveCache,null);
+      if(cache && cache.eventoId===eventoId && Array.isArray(cache.convidados) && Array.isArray(cache.checkins)) {
+        setConvidados(cache.convidados);setCheckins(cache.checkins);setListaLocal(true);
+      }
+    } catch(e) {setMensagemFila('Não foi possível ler os dados locais. Preserve o armazenamento do aplicativo e utilize a lista de contingência.');}
+  },[chaveFila,chaveCache]);
+  async function sincronizarFila() {
+    if(!sessaoToken || !filaPronta || !navigator.onLine || syncRef.current || Date.now()>=expiraEm || !filaRef.current.length)return;
+    syncRef.current=true;setSincronizando(true);setMensagemFila('');
+    try {
+      for(const item of [...filaRef.current]) {
+        if(!navigator.onLine || sessaoAtual.current!==sessaoToken || Date.now()>=expiraEm) break;
+        const {data,error}=await supabase.rpc('registrar_checkin_recepcao',{p_token:sessaoToken,p_convidado_id:item.id,p_dispositivo_id:null});
+        if(error || !data)throw new Error(error?.message||'Presença não confirmada pelo servidor.');
+        if(sessaoAtual.current!==sessaoToken)break;
+        salvarFila(filaRef.current.filter(p=>p.id!==item.id));
+        setCheckins(atual=>atual.some(c=>c.convidado_id===item.id)?atual:[...atual,{convidado_id:item.id}]);
+      }
+      if(!filaRef.current.length) setMensagemFila('Registros locais sincronizados.');
+      await carregar(eventoId,true);
+    } catch(e) {setMensagemFila('Registros mantidos no dispositivo. Sincronização pendente: '+(e?.message||'falha de conexão'));}
+    finally {syncRef.current=false;setSincronizando(false);}
+  }
+  useEffect(()=>{
+    if(!online || !filaPronta || !fila.length)return;
+    void sincronizarFila();
+    const timer=setInterval(()=>void sincronizarFila(),10000);
+    return ()=>clearInterval(timer);
+  },[online,filaPronta,fila.length,sessaoToken,expiraEm]);
+  async function atualizarManual(){
+    if(!navigator.onLine){setMensagemFila('Sem conexão. Os registros locais permanecem salvos.');return;}
+    if(filaRef.current.length) await sincronizarFila();
+    else await carregar(eventoId);
+  }
   useEffect(() => {
     const atualizar = () => setOnline(navigator.onLine);
     atualizar();
@@ -83,7 +146,7 @@ export default function Home() {
   const [mensagemFaixas, setMensagemFaixas] = useState('');
   useEffect(() => {
     if (!eventoId || !expiraEm) return;
-    const verificar = () => {if(Date.now() >= expiraEm && !emCursoRef.current.size && !ocupado && !salvandoFaixas) sair();};
+    const verificar = () => {if(Date.now() >= expiraEm && !emCursoRef.current.size && !ocupado && !salvandoFaixas && !syncRef.current) sair(true);};
     verificar();
     const timer = setInterval(verificar,1000);
     document.addEventListener('visibilitychange',verificar);
@@ -102,8 +165,9 @@ export default function Home() {
         setRecepcionista(saved.recepcionista);
         setEventoNome(saved.eventoNome||'Recepção de convidados');
         setSessaoToken(saved.sessaoToken);
-      } else {window.localStorage.removeItem('pm:event-session');}
+      } else {if(saved?.sessaoToken)window.localStorage.removeItem(CACHE_PREFIXO+saved.sessaoToken);window.localStorage.removeItem('pm:event-session');}
     } catch(e) { /* Private browsing or invalid saved data: manual login. */ }
+    try{if(Object.keys(localStorage).some(k=>k.startsWith(FILA_PREFIXO)))setAcessoMensagem('Há registros locais pendentes neste aparelho. Acesse o evento e a recepcionista correspondentes para sincronizar.');}catch(e){}
     setRestaurando(false);
   }, []);
 
@@ -203,8 +267,13 @@ export default function Home() {
     setAcessoMensagem('');
   }
 
-  function sair() {
-    try{localStorage.removeItem('pm:event-session');}catch(e){}
+  function sair(expirada = false) {
+    if(syncRef.current || emCursoRef.current.size || ocupado || salvandoFaixas)return;
+    if(expirada!==true && filaRef.current.length && !window.confirm('Há check-ins ainda não sincronizados. Eles ficarão neste aparelho. Para sincronizá-los, retorne ao mesmo evento com a mesma recepcionista. Deseja sair?'))return;
+    const tinhaPendentes=filaRef.current.length>0;
+    try{localStorage.removeItem('pm:event-session');if(chaveCache)localStorage.removeItem(chaveCache);}catch(e){}
+    if(tinhaPendentes)setAcessoMensagem('Existem registros locais pendentes. Retorne ao mesmo evento e recepcionista para sincronizá-los.');
+    filaRef.current=[];setFila([]);setFilaPronta(false);setListaLocal(false);
     sessaoAtual.current='';setExpiraEm(0);setLetraAtiva('');
     setEventoId('');
     setSessaoToken('');setEventoNome('');
@@ -221,7 +290,7 @@ export default function Home() {
   async function carregar(id, preservarErro = false) {
     if (!UUID_RE.test(id) || sessaoAtual.current !== (sessaoToken||id)) return;
     const aindaAtivo=()=>sessaoAtual.current===(sessaoToken||id);
-    if(typeof navigator!=='undefined' && !navigator.onLine) {setErro('Sem internet. Check-ins não serão enviados até a conexão retornar.');return;}
+    if(typeof navigator!=='undefined' && !navigator.onLine) {setListaLocal(true);setErro('Sem internet. Use a lista já carregada; os novos check-ins ficam pendentes de sincronização.');return;}
     setCarregando(true);
     if (!preservarErro) setErro('');
     setAviso('');
@@ -234,7 +303,11 @@ export default function Home() {
         if(!convidadosNovos.length) setAviso('Lista vazia ou sessão expirada. Se havia convidados, toque em Trocar evento para renovar o acesso.');
         setConvidados(convidadosNovos);
         const presencas=convidadosNovos.filter(c=>c.presente).map(c=>({convidado_id:c.id}));
-        setCheckins(presencas);
+        setCheckins(presencas);setListaLocal(false);
+        if(chaveCache && convidadosNovos.length) {
+          try{localStorage.setItem(chaveCache,JSON.stringify({eventoId:id,convidados:convidadosNovos,checkins:presencas}));}
+          catch(e){setMensagemFila('Não foi possível guardar a lista para uso offline.');}
+        }
       } else {
         const [resultadoConvidados, resultadoCheckins] = await Promise.all([
           supabase.from('convidados').select('*').eq('evento_id', id).order('nome'),
@@ -269,6 +342,7 @@ export default function Home() {
   }, [eventoId, idValido, sessaoToken]);
   useEffect(()=>{if(!eventoId||!sessaoToken)return;const intervalo=setInterval(()=>carregar(eventoId,true),8000);return ()=>clearInterval(intervalo);},[eventoId,sessaoToken]);
 
+  useEffect(()=>{if(online && idValido)void carregar(eventoId,true);},[online,eventoId,sessaoToken]);
   const presentesIds = useMemo(() => new Set(checkins.map(c => c.convidado_id)), [checkins]);
   const lista = convidados.filter(c => {
     const encontrado = corresponde(c.nome,busca);
@@ -307,8 +381,17 @@ export default function Home() {
 
   async function check(convidado) {
     if (!idValido || emCursoRef.current.has(convidado.id)) return;
-    if(typeof navigator!=='undefined' && !navigator.onLine) {setErro('Sem internet. Não foi possível confirmar a presença.');return;}
+    if(filaRef.current.some(p=>p.id===convidado.id))return;
     if(Date.now()>=expiraEm){setErro('Sessão expirada. Entre novamente.');return;}
+    if(!navigator.onLine){
+      if(!sessaoToken || !filaPronta){setErro('Modo offline exige acesso regular e armazenamento local disponível.');return;}
+      if(presentesIds.has(convidado.id)){setErro('Desfazer presença exige internet.');return;}
+      try{
+        salvarFila([...filaRef.current,{id:convidado.id,nome:convidado.nome,registradoEm:new Date().toISOString()}]);
+        setBusca('');setErro('');setMensagemFila('Chegada salva neste aparelho. Aguardando conexão.');
+      }catch(e){setErro('Não foi possível salvar a presença localmente. Use a lista impressa.');}
+      return;
+    }
     if(presentesIds.has(convidado.id) && !window.confirm('Desfazer presença de '+convidado.nome+'?')) return;
     // Lock only this guest: the next guest remains searchable and clickable.
     emCursoRef.current.add(convidado.id);
@@ -437,12 +520,18 @@ export default function Home() {
               <h1>{eventoNome || 'Recepção de convidados'}</h1>
               <p>Evento {codigoEvento} · {recepcionista}</p>
             </div>
-            <button onClick={sair} style={{border:'1px solid #f0d8e1',borderRadius:12,background:'transparent',color:'white',padding:'10px 13px',cursor:'pointer'}}>Trocar evento</button>
+            <button onClick={()=>sair()} style={{border:'1px solid #f0d8e1',borderRadius:12,background:'transparent',color:'white',padding:'10px 13px',cursor:'pointer'}}>Trocar evento</button>
           </header>
           {erro && <p role="alert">{erro}</p>}
           {aviso && !carregando && <p role="status" style={{padding:'14px',background:'#fff6ee',border:'1px solid #e7d4bf',borderRadius:'12px',color:'#6b4939'}}>{aviso}</p>}
-           <p role="status" style={{margin:'10px 0',color:online?'#427252':'#9a4c23',fontSize:13,fontWeight:700}}>{online ? '● Online · presenças confirmadas pelo servidor' : '● Offline · check-in indisponível nesta versão'}</p>
-           <section className="stats">
+           <p role="status" style={{margin:'10px 0',color:online?'#427252':'#9a4c23',fontSize:13,fontWeight:700}}>{online ? '● Rede disponível · presenças confirmadas pelo servidor' : '● Offline · '+(sessaoToken?'check-ins armazenados neste aparelho':'modo de teste sem fila offline')}</p>
+          <section style={{display:'flex',alignItems:'center',justifyContent:'space-between',gap:8,margin:'8px 0 12px'}}>
+            <button type="button" onClick={atualizarManual} disabled={!online||sincronizando||carregando} style={{border:'1px solid var(--borda)',background:'#fff',color:'var(--vinho)',borderRadius:10,padding:'10px 12px',fontWeight:700}}>{sincronizando?'Sincronizando…':'↻ Atualizar lista'}</button>
+            {fila.length>0 && <strong role="status" style={{color:'#9a4c23',fontSize:13}}>{fila.length} aguardando sincronização</strong>}
+          </section>
+          {listaLocal && <p role="status" style={{fontSize:13,color:'#9a4c23'}}>Última lista disponível no dispositivo. Confira a atualização quando a conexão retornar.</p>}
+          {mensagemFila && <p role="status" style={{fontSize:13,color:'var(--ameixa)'}}>{mensagemFila}</p>}
+          <section className="stats">
             <div><b>{convidados.length}</b><span>Convidados</span></div>
             <div><b>{presentes}</b><span>Presentes</span></div>
             <div><b>{convidados.length - presentes}</b><span>Pendentes</span></div>
@@ -517,6 +606,7 @@ export default function Home() {
                 {carregando && <p role="status">Atualizando convidados...</p>}
                 {listaOrdenada.map((c,index) => {
                   const presente = presentesIds.has(c.id);
+                  const pendenteLocal = fila.some(p=>p.id===c.id);
                   return (
                     <article key={c.id} id={index===0||inicial(listaOrdenada[index-1].nome)!==inicial(c.nome)?'pm-letra-'+inicial(c.nome):undefined} style={{scrollMarginTop:20}} className={presente ? 'checked' : ''}>
                       <div>
@@ -524,8 +614,8 @@ export default function Home() {
                         {(temMesas||ehCrianca(c)) && <p>{temMesas ? apresentarMesa(c.mesa) : ''}{ehCrianca(c) ? `${temMesas?' · ':''}Criança · ${c.idade} anos` : ''}</p>}
                       </div>
                       <div style={{display:'grid',gap:8,width:'100%'}}>
-                        <button disabled={Boolean(checkinsEmCurso[c.id])} onClick={() => check(c)}>
-                          {checkinsEmCurso[c.id] ? 'Confirmando...' : presente ? '✓ Presente' : 'Fazer check-in'}
+                        <button disabled={Boolean(checkinsEmCurso[c.id]) || pendenteLocal} onClick={() => check(c)}>
+                          {pendenteLocal ? '◷ Aguardando sincronização' : checkinsEmCurso[c.id] ? 'Confirmando...' : presente ? '✓ Presente' : 'Fazer check-in'}
                         </button>
                         <button type="button" disabled={ocupado || carregando}
                           onClick={() => confirmarIdade(c)}
