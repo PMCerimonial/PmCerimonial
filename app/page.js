@@ -73,6 +73,36 @@ export default function Home() {
   const [online,setOnline] = useState(true);
   const [letraAtiva,setLetraAtiva] = useState('');
   const sessaoAtual = useRef('');
+  const [interfaceOffline,setInterfaceOffline] = useState('pendente');
+  useEffect(()=>{
+    if(!('serviceWorker' in navigator)) {setInterfaceOffline('indisponivel');return;}
+    if(!navigator.onLine)return;
+    let ativo=true;
+    let timer;
+    let canal;
+    async function prepararInterface(){
+      try {
+        setInterfaceOffline('preparando');
+        await navigator.serviceWorker.register('/sw.js',{scope:'/'});
+        const registro=await navigator.serviceWorker.ready;
+        if(!ativo)return;
+        const urls=[...new Set([
+          ...Array.from(document.querySelectorAll('script[src],link[href]'),el=>el.src||el.href),
+          ...performance.getEntriesByType('resource').map(r=>r.name)
+        ])].filter(url=>{try{const u=new URL(url);return u.origin===location.origin && u.pathname.startsWith('/_next/static/');}catch(e){return false;}});
+        canal=new MessageChannel();
+        canal.port1.onmessage=e=>{
+          clearTimeout(timer);
+          if(ativo)setInterfaceOffline(e.data?.ok?'pronta':'indisponivel');
+          canal.port1.close();
+        };
+        timer=setTimeout(()=>{if(ativo)setInterfaceOffline('indisponivel');canal.port1.close();},45000);
+        registro.active.postMessage({type:'PM_PREPARE',urls},[canal.port2]);
+      }catch(e){if(ativo)setInterfaceOffline('indisponivel');}
+    }
+    void prepararInterface();
+    return ()=>{ativo=false;clearTimeout(timer);canal?.port1.close();};
+  },[online]);
   const [fila,setFila] = useState([]);
   const [filaPronta,setFilaPronta] = useState(false);
   const [sincronizando,setSincronizando] = useState(false);
@@ -524,6 +554,7 @@ export default function Home() {
           </header>
           {erro && <p role="alert">{erro}</p>}
           {aviso && !carregando && <p role="status" style={{padding:'14px',background:'#fff6ee',border:'1px solid #e7d4bf',borderRadius:'12px',color:'#6b4939'}}>{aviso}</p>}
+           {online && <p role="status" style={{fontSize:12,color:'var(--ameixa)',margin:'8px 0'}}>{interfaceOffline==='pronta'?'✓ Interface preparada para abertura offline':interfaceOffline==='indisponivel'?'Abertura offline ainda não preparada. Mantenha a lista impressa.':'Preparando interface para abertura offline…'}</p>}
            <p role="status" style={{margin:'10px 0',color:online?'#427252':'#9a4c23',fontSize:13,fontWeight:700}}>{online ? '● Rede disponível · presenças confirmadas pelo servidor' : '● Offline · '+(sessaoToken?'check-ins armazenados neste aparelho':'modo de teste sem fila offline')}</p>
           <section style={{display:'flex',alignItems:'center',justifyContent:'space-between',gap:8,margin:'8px 0 12px'}}>
             <button type="button" onClick={atualizarManual} disabled={!online||sincronizando||carregando} style={{border:'1px solid var(--borda)',background:'#fff',color:'var(--vinho)',borderRadius:10,padding:'10px 12px',fontWeight:700}}>{sincronizando?'Sincronizando…':'↻ Atualizar lista'}</button>
