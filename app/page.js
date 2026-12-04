@@ -34,6 +34,10 @@ function apresentarMesa(valor) {
   return texto;
 }
 
+const SESSION_MS = 12 * 60 * 60 * 1000;
+const normalizar = v => String(v ?? '').normalize('NFD').replace(/[\u0300-\u036f]/g,'').toLowerCase().trim();
+const corresponde = (nome, busca) => normalizar(busca).split(/\s+/).every(p => normalizar(nome).includes(p));
+const inicial = nome => normalizar(nome).charAt(0).toUpperCase();
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
 
 export default function Home() {
@@ -59,32 +63,54 @@ export default function Home() {
   const [checkinsEmCurso, setCheckinsEmCurso] = useState({});
   const [restaurando, setRestaurando] = useState(true);
   const emCursoRef = useRef(new Set());
+  const [expiraEm,setExpiraEm] = useState(0);
+  const [online,setOnline] = useState(true);
+  const [letraAtiva,setLetraAtiva] = useState('');
+  const sessaoAtual = useRef('');
+  useEffect(() => {
+    const atualizar = () => setOnline(navigator.onLine);
+    atualizar();
+    window.addEventListener('online',atualizar);
+    window.addEventListener('offline',atualizar);
+    return () => {window.removeEventListener('online',atualizar);window.removeEventListener('offline',atualizar);};
+  },[]);
+
   const [faixas, setFaixas] = useState(null);
   const [editandoFaixas, setEditandoFaixas] = useState(false);
   const [limiteIsento, setLimiteIsento] = useState('');
   const [limiteMeia, setLimiteMeia] = useState('');
   const [salvandoFaixas, setSalvandoFaixas] = useState(false);
   const [mensagemFaixas, setMensagemFaixas] = useState('');
+  useEffect(() => {
+    if (!eventoId || !expiraEm) return;
+    const verificar = () => {if(Date.now() >= expiraEm && !emCursoRef.current.size && !ocupado && !salvandoFaixas) sair();};
+    verificar();
+    const timer = setInterval(verificar,1000);
+    document.addEventListener('visibilitychange',verificar);
+    return () => {clearInterval(timer);document.removeEventListener('visibilitychange',verificar);};
+  },[eventoId,expiraEm,ocupado,salvandoFaixas]);
 
   useEffect(() => {
     try {
       const saved=JSON.parse(window.localStorage.getItem('pm:event-session')||'null');
-      if(saved && UUID_RE.test(saved.eventoId||'') && saved.sessaoToken && saved.codigoEvento && saved.recepcionista) {
+      if(saved && UUID_RE.test(saved.eventoId||'') && saved.sessaoToken && saved.codigoEvento && saved.recepcionista && Number(saved.expiraEm)>Date.now()) {
         // Revalidation on the server happens when the event list is fetched.
+        sessaoAtual.current = saved.sessaoToken;
+        setExpiraEm(saved.expiraEm);
         setEventoId(saved.eventoId);
         setCodigoEvento(saved.codigoEvento);
         setRecepcionista(saved.recepcionista);
         setEventoNome(saved.eventoNome||'Recepção de convidados');
         setSessaoToken(saved.sessaoToken);
-      }
+      } else {window.localStorage.removeItem('pm:event-session');}
     } catch(e) { /* Private browsing or invalid saved data: manual login. */ }
     setRestaurando(false);
   }, []);
 
   useEffect(() => {
-    if(!UUID_RE.test(eventoId) || !sessaoToken)return;
-    try {window.localStorage.setItem('pm:event-session',JSON.stringify({eventoId,codigoEvento,recepcionista,eventoNome,sessaoToken}));} catch(e) {}
-  }, [eventoId,codigoEvento,recepcionista,eventoNome,sessaoToken]);
+    if(!UUID_RE.test(eventoId) || !sessaoToken || expiraEm<=Date.now())return;
+    try {window.localStorage.setItem('pm:event-session',JSON.stringify({eventoId,codigoEvento,recepcionista,eventoNome,sessaoToken,expiraEm}));} catch(e) {}
+  }, [eventoId,codigoEvento,recepcionista,eventoNome,sessaoToken,expiraEm]);
 
   useEffect(() => {
     let ativo=true;
@@ -155,7 +181,7 @@ export default function Home() {
     setAcessoMensagem('Conferindo evento e equipe…');
     if (EVENTOS_TESTE[codigo]) {
       if (!RECEPCIONISTAS.includes(recepcionista)) {setAcessoMensagem('Escolha uma recepcionista da equipe.');return;}
-      setSessaoToken('');setEventoNome('Allan & Luciana');setEventoId(EVENTOS_TESTE[codigo]);setAcessoMensagem('');return;
+      sessaoAtual.current=EVENTOS_TESTE[codigo];setExpiraEm(Date.now()+SESSION_MS);setSessaoToken('');setEventoNome('Allan & Luciana');setEventoId(EVENTOS_TESTE[codigo]);setAcessoMensagem('');return;
     }
     const {data:localizados,error:erroEvento}=await supabase.rpc('buscar_evento_por_codigo',{p_codigo:codigoNumerico});
     if (erroEvento || !localizados?.length) {setAcessoMensagem('Evento não encontrado. Confira o código e a data cadastrada.');return;}
@@ -168,6 +194,8 @@ export default function Home() {
       p_codigo:codigoNumerico,p_recepcionista_id:pessoa.recepcionista_id,p_dispositivo_id:null
     });
     if(erroSessao || !sessoes?.length){setAcessoMensagem('Não foi possível iniciar a recepção: '+(erroSessao?.message||'Sem sessão válida.'));return;}
+    sessaoAtual.current=sessoes[0].token;
+    setExpiraEm(Date.now()+SESSION_MS);
     setSessaoToken(sessoes[0].token);
     setEventoNome(sessoes[0].evento_nome||encontrado.nome);
     setEventoId(sessoes[0].evento_id);
@@ -177,6 +205,7 @@ export default function Home() {
 
   function sair() {
     try{localStorage.removeItem('pm:event-session');}catch(e){}
+    sessaoAtual.current='';setExpiraEm(0);setLetraAtiva('');
     setEventoId('');
     setSessaoToken('');setEventoNome('');
     setConvidados([]);
@@ -190,7 +219,8 @@ export default function Home() {
   }
 
   async function carregar(id, preservarErro = false) {
-    if (!UUID_RE.test(id)) return;
+    if (!UUID_RE.test(id) || sessaoAtual.current !== (sessaoToken||id)) return;
+    const aindaAtivo=()=>sessaoAtual.current===(sessaoToken||id);
     if(typeof navigator!=='undefined' && !navigator.onLine) {setErro('Sem internet. Check-ins não serão enviados até a conexão retornar.');return;}
     setCarregando(true);
     if (!preservarErro) setErro('');
@@ -198,6 +228,7 @@ export default function Home() {
     try {
       if(sessaoToken){
         const {data,error}=await supabase.rpc('listar_convidados_recepcao',{p_token:sessaoToken});
+        if(!aindaAtivo()) return;
         if(error){setErro('Não foi possível consultar a lista autorizada: '+error.message+'.');return;}
         const convidadosNovos=(data||[]).map(c=>({...c,id:c.convidado_id,idade:c.idade_crianca}));
         if(!convidadosNovos.length) setAviso('Lista vazia ou sessão expirada. Se havia convidados, toque em Trocar evento para renovar o acesso.');
@@ -209,6 +240,7 @@ export default function Home() {
           supabase.from('convidados').select('*').eq('evento_id', id).order('nome'),
           supabase.from('checkins').select('id,convidado_id').eq('evento_id', id)
         ]);
+        if (!aindaAtivo()) return;
         if (resultadoConvidados.error) {setErro('Falha ao consultar convidados: '+resultadoConvidados.error.message+'.');return;}
         if (resultadoCheckins.error) {setErro('Falha ao consultar presenças: '+resultadoCheckins.error.message+' — mantendo os números da última confirmação.');return;}
         const dados=resultadoConvidados.data||[];
@@ -239,14 +271,27 @@ export default function Home() {
 
   const presentesIds = useMemo(() => new Set(checkins.map(c => c.convidado_id)), [checkins]);
   const lista = convidados.filter(c => {
-    const encontrado = (c.nome || '').toLowerCase().includes(busca.toLowerCase());
+    const encontrado = corresponde(c.nome,busca);
     const presente = presentesIds.has(c.id);
     return encontrado && (filtro === 'todos' || (filtro === 'presentes' && presente) || (filtro === 'pendentes' && !presente));
   });
+  const temMesas = convidados.some(c => {const m=normalizar(c.mesa);return m && !['a definir','mesa a definir','sem mesa','sem setor','sem setorizacao'].includes(m);});
   const mesas = Array.from(new Set(convidados.map(c => apresentarMesa(c.mesa))))
     .sort((a, b) => a.localeCompare(b, 'pt-BR', {numeric: true}));
   const mesaAtual = mesas.includes(mesaSelecionada) ? mesaSelecionada : (mesas[0] || '');
   const convidadosDaMesa = convidados.filter(c => apresentarMesa(c.mesa) === mesaAtual);
+  const listaOrdenada = (filtro==='mesas' ? convidadosDaMesa.filter(c=>corresponde(c.nome,busca)) : lista).slice().sort((a,b)=>String(a.nome||'').localeCompare(String(b.nome||''),'pt-BR',{sensitivity:'base'}));
+  const letras = [...new Set(listaOrdenada.map(c=>inicial(c.nome)))];
+  useEffect(()=>{
+    if (!eventoId || filtro==='buffet') return;
+    const atualizar=()=>{
+      const itens=Array.from(document.querySelectorAll('[id^="pm-letra-"]'));
+      const atual=itens.filter(el=>el.getBoundingClientRect().top<=100).pop()||itens[0];
+      setLetraAtiva(atual?atual.id.slice(9):'');
+    };
+    atualizar();window.addEventListener('scroll',atualizar,{passive:true});
+    return ()=>window.removeEventListener('scroll',atualizar);
+  },[eventoId,filtro,busca,letras.join('')]);
   const presentesDaMesa = convidadosDaMesa.filter(c => presentesIds.has(c.id)).length;
   const presentes = convidados.filter(c => presentesIds.has(c.id)).length;
   // Apenas registros com idade infantil confirmada são contabilizados como crianças.
@@ -263,6 +308,8 @@ export default function Home() {
   async function check(convidado) {
     if (!idValido || emCursoRef.current.has(convidado.id)) return;
     if(typeof navigator!=='undefined' && !navigator.onLine) {setErro('Sem internet. Não foi possível confirmar a presença.');return;}
+    if(Date.now()>=expiraEm){setErro('Sessão expirada. Entre novamente.');return;}
+    if(presentesIds.has(convidado.id) && !window.confirm('Desfazer presença de '+convidado.nome+'?')) return;
     // Lock only this guest: the next guest remains searchable and clickable.
     emCursoRef.current.add(convidado.id);
     setCheckinsEmCurso(prev=>({...prev,[convidado.id]:true}));
@@ -344,7 +391,7 @@ export default function Home() {
     if(!navigator.onLine){setErro('Inclusão de convidado extra necessita conexão nesta versão de testes.');return;}
     const nome=window.prompt('Nome do convidado extra:');
     if(!nome?.trim()) return;
-    const mesa=window.prompt('Mesa ou setor:')||'A definir';
+    const mesa=temMesas ? (window.prompt('Mesa ou setor:')||'A definir') : '';
     setErro('');
     const {error}=sessaoToken
       ? await supabase.rpc('incluir_convidado_recepcao',{p_token:sessaoToken,p_nome:nome.trim(),p_mesa:mesa})
@@ -394,18 +441,22 @@ export default function Home() {
           </header>
           {erro && <p role="alert">{erro}</p>}
           {aviso && !carregando && <p role="status" style={{padding:'14px',background:'#fff6ee',border:'1px solid #e7d4bf',borderRadius:'12px',color:'#6b4939'}}>{aviso}</p>}
-           <p role="status" style={{margin:'10px 0',color:'#427252',fontSize:13,fontWeight:700}}>Presenças confirmadas pelo servidor · pesquisa livre durante cada check-in</p>
+           <p role="status" style={{margin:'10px 0',color:online?'#427252':'#9a4c23',fontSize:13,fontWeight:700}}>{online ? '● Online · presenças confirmadas pelo servidor' : '● Offline · check-in indisponível nesta versão'}</p>
            <section className="stats">
             <div><b>{convidados.length}</b><span>Convidados</span></div>
             <div><b>{presentes}</b><span>Presentes</span></div>
             <div><b>{convidados.length - presentes}</b><span>Pendentes</span></div>
           </section>
+          <div style={{margin:'0 0 16px',color:'var(--ameixa)',fontSize:13}}>
+            <div style={{display:'flex',justifyContent:'space-between'}}><span>Progresso da recepção</span><strong>{convidados.length?Math.round(100*presentes/convidados.length):0}%</strong></div>
+            <progress value={presentes} max={convidados.length||1} style={{width:'100%',accentColor:'#873c60'}} />
+          </div>
           <section aria-label="Resumo infantil" style={{background:'#fff',border:'1px solid var(--borda)',borderRadius:16,padding:'14px 18px',margin:'-4px 0 16px',display:'flex',justifyContent:'space-between',alignItems:'center',gap:12}}>
             <span style={{color:'var(--ameixa)',fontWeight:700}}>Crianças presentes</span>
             <strong style={{fontSize:28,color:'var(--vinho)'}}>{criancasPresentes}</strong>
           </section>
           <nav aria-label="Abas do evento" style={{display:'grid',gridTemplateColumns:'repeat(3,minmax(0,1fr))',gap:5,margin:'12px 0 18px'}}>
-            {[['todos','Todos'],['presentes','Presentes'],['pendentes','Pendentes'],['mesas','Mesas'],['buffet','Buffet']].map(([valor, texto]) => (
+            {[['todos','Todos'],['presentes','Presentes'],['pendentes','Pendentes'],['mesas','Mesas'],['buffet','Buffet']].filter(([valor])=>valor!=='mesas'||temMesas||filtro==='mesas').map(([valor, texto]) => (
               <button key={valor} type="button" className={filtro === valor ? 'active' : ''}
                 onClick={() => {setFiltro(valor);setBusca('');setAlterandoMesaId(null);}}
                 style={{padding:'11px 3px',fontSize:12,minWidth:0,whiteSpace:'nowrap'}}>
@@ -461,18 +512,16 @@ export default function Home() {
                 <input aria-label="Pesquisar convidado" value={busca}
                   onChange={e => setBusca(e.target.value)} placeholder="Pesquisar convidado..." />
               </section>
-              <section className="list">
+              <div style={{display:'grid',gridTemplateColumns:'minmax(0,1fr) 30px',gap:6,alignItems:'start'}}>
+              <section className="list" style={{minWidth:0}}>
                 {carregando && <p role="status">Atualizando convidados...</p>}
-                {(filtro === 'mesas'
-                  ? convidadosDaMesa.filter(c => (c.nome || '').toLowerCase().includes(busca.toLowerCase()))
-                  : lista
-                ).map(c => {
+                {listaOrdenada.map((c,index) => {
                   const presente = presentesIds.has(c.id);
                   return (
-                    <article key={c.id} className={presente ? 'checked' : ''}>
+                    <article key={c.id} id={index===0||inicial(listaOrdenada[index-1].nome)!==inicial(c.nome)?'pm-letra-'+inicial(c.nome):undefined} style={{scrollMarginTop:20}} className={presente ? 'checked' : ''}>
                       <div>
                         <h2>{c.nome}</h2>
-                        <p>{apresentarMesa(c.mesa)}{ehCrianca(c) ? ` · Criança · ${c.idade} anos` : ''}</p>
+                        {(temMesas||ehCrianca(c)) && <p>{temMesas ? apresentarMesa(c.mesa) : ''}{ehCrianca(c) ? `${temMesas?' · ':''}Criança · ${c.idade} anos` : ''}</p>}
                       </div>
                       <div style={{display:'grid',gap:8,width:'100%'}}>
                         <button disabled={Boolean(checkinsEmCurso[c.id])} onClick={() => check(c)}>
@@ -507,10 +556,14 @@ export default function Home() {
                   );
                 })}
                 {!carregando && (filtro === 'mesas'
-                  ? !convidadosDaMesa.some(c => (c.nome || '').toLowerCase().includes(busca.toLowerCase()))
+                  ? !convidadosDaMesa.some(c => corresponde(c.nome,busca))
                   : !lista.length
                 ) && !aviso && !erro && <div className="empty">Nenhum convidado encontrado.</div>}
               </section>
+              <nav aria-label="Navegação alfabética" style={{position:'sticky',top:8,maxHeight:'calc(100dvh - 16px)',overflowY:'auto',display:'flex',flexDirection:'column',gap:0,background:'#f4e5ec',borderRadius:12,padding:'4px 0'}}>
+                {'ABCDEFGHIJKLMNOPQRSTUVWXYZ'.split('').map(l=><button type="button" key={l} disabled={!letras.includes(l)} aria-label={'Ir para letra '+l} aria-current={letraAtiva===l?'true':undefined} onClick={()=>{setLetraAtiva(l);document.getElementById('pm-letra-'+l)?.scrollIntoView({block:'start',behavior:'smooth'});}} style={{border:0,background:letraAtiva===l?'#78364f':'transparent',color:letraAtiva===l?'white':letras.includes(l)?'#78364f':'#b7a9af',padding:'1px 0',minHeight:19,fontSize:11,fontWeight:700,borderRadius:6}}>{l}</button>)}
+              </nav>
+              </div>
             </>
           )}
         </>
