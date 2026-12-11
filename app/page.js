@@ -340,7 +340,7 @@ export default function Home() {
         }
       } else {
         const [resultadoConvidados, resultadoCheckins] = await Promise.all([
-          supabase.from('convidados').select('*').eq('evento_id', id).order('nome'),
+          supabase.from('convidados').select('*').eq('evento_id', id).is('excluido_em',null).order('nome'),
           supabase.from('checkins').select('id,convidado_id').eq('evento_id', id)
         ]);
         if (!aindaAtivo()) return;
@@ -499,6 +499,34 @@ export default function Home() {
     finally{setOcupado(false);}
   }
 
+  async function gerirExtra(convidado, acao) {
+    if (!idValido || !convidado.extraordinario || ocupado || emCursoRef.current.has(convidado.id) || filaRef.current.some(p=>p.id===convidado.id)) return;
+    if (!navigator.onLine || !sessaoToken) {setErro('A edição e exclusão de extras exigem internet e uma sessão regular.');return;}
+    let nome=null;
+    if (acao==='editar') {
+      const texto=window.prompt('Corrigir nome do convidado extra:',convidado.nome);
+      if (texto===null) return;
+      nome=texto.trim();
+      if (!nome || nome.length>250) {setErro('Informe um nome válido.');return;}
+      if (nome===convidado.nome) return;
+    } else if (acao==='excluir') {
+      if (!window.confirm('Excluir o convidado extra '+convidado.nome+'?'+(presentesIds.has(convidado.id)?' A presença também deixará de contar nos indicadores.':''))) return;
+    } else return;
+    setOcupado(true);setErro('');
+    emCursoRef.current.add(convidado.id);
+    setCheckinsEmCurso(atual=>({...atual,[convidado.id]:true}));
+    try {
+      const {data,error}=await supabase.rpc('gerir_extra_recepcao',{p_token:sessaoToken,p_convidado_id:convidado.id,p_acao:acao,p_nome:nome});
+      if(error || data!==true) {setErro('Não foi possível '+acao+' o convidado: '+(error?.message||'Alteração não confirmada.'));return;}
+      if(sessaoAtual.current!==sessaoToken)return;
+      setConvidados(atual=>acao==='excluir'?atual.filter(c=>c.id!==convidado.id):atual.map(c=>c.id===convidado.id?{...c,nome}:c));
+      if(acao==='excluir')setCheckins(atual=>atual.filter(c=>c.convidado_id!==convidado.id));
+      if(acao==='editar')setBusca(nome);
+      await carregar(eventoId);
+    } catch(e){setErro('Falha ao gerenciar convidado extra: '+(e?.message||'erro de conexão'));}
+    finally{emCursoRef.current.delete(convidado.id);setCheckinsEmCurso(atual=>{const novo={...atual};delete novo[convidado.id];return novo;});setOcupado(false);}
+  }
+
   async function adicionar() {
     if(!idValido) return;
     if(!navigator.onLine){setErro('Inclusão de convidado extra necessita conexão nesta versão de testes.');return;}
@@ -642,6 +670,7 @@ export default function Home() {
                     <article key={c.id} id={index===0||inicial(listaOrdenada[index-1].nome)!==inicial(c.nome)?'pm-letra-'+inicial(c.nome):undefined} style={{scrollMarginTop:20}} className={presente ? 'checked' : ''}>
                       <div>
                         <h2>{c.nome}</h2>
+                        {c.extraordinario && <small style={{color:'var(--vinho)',fontWeight:700}}>Convidado extra</small>}
                         {(temMesas||ehCrianca(c)) && <p>{temMesas ? apresentarMesa(c.mesa) : ''}{ehCrianca(c) ? `${temMesas?' · ':''}Criança · ${c.idade} anos` : ''}</p>}
                       </div>
                       <div style={{display:'grid',gap:8,width:'100%'}}>
@@ -653,6 +682,10 @@ export default function Home() {
                           style={{border:'1px solid var(--borda)',borderRadius:10,padding:'9px 12px',background:'#fff',color:'var(--vinho)',fontSize:12,fontWeight:600,cursor:'pointer',width:'100%'}}>
                           {ehCrianca(c) ? 'Alterar idade da criança' : 'É criança? Informar idade'}
                         </button>
+                        {c.extraordinario && sessaoToken && <div style={{display:'flex',gap:8}}>
+                          <button type="button" disabled={!online || ocupado || carregando || pendenteLocal || Boolean(checkinsEmCurso[c.id])} onClick={()=>gerirExtra(c,'editar')} style={{flex:1,background:'#fff',color:'var(--vinho)',border:'1px solid var(--borda)',borderRadius:10,padding:8,fontSize:12}}>Editar nome</button>
+                          <button type="button" disabled={!online || ocupado || carregando || pendenteLocal || Boolean(checkinsEmCurso[c.id])} onClick={()=>gerirExtra(c,'excluir')} style={{flex:1,background:'#fff',color:'#a12d40',border:'1px solid #e8cbd2',borderRadius:10,padding:8,fontSize:12}}>Excluir extra</button>
+                        </div>}
                         {filtro === 'mesas' && (alterandoMesaId === c.id ? (
                           <div style={{display:'grid',gap:8,padding:10,background:'#faf5f7',borderRadius:12}}>
                             <label htmlFor={'nova-mesa-'+c.id} style={{fontSize:13,fontWeight:700}}>Nova mesa ou setor</label>
